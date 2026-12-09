@@ -45,6 +45,7 @@ typedef struct NJDerivs {
   /* below for CRISPR case */
   double deriv_leading_t; /* partial deriv wrt leading branch length */
   double deriv_sil;       /* partial deriv wrt silencing rate */
+  double deriv_dropout;   /* partial deriv wrt dropout probability */
   unsigned int zero_likl; /* likelihood evaluated to zero */
 } NJDerivs;
 

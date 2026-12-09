@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <assert.h>
 #include <float.h>
+#include <math.h>
 #include <phast/tree_model.h>
 #include <phast/dgamma.h>
 #include <nuisance.h>
@@ -22,13 +23,34 @@
 
 /* helper functions for nuisance parameters in variational
    inference. For now these include only the HKY ti/tv parameter for
-   DNA models and the silencing rate and leading branch length for
-   CRISPR models */
+   DNA models and the silencing rate, leading branch length, and
+   (optionally) dropout probability for CRISPR models */
+
+/* number of CRISPR nuisance params: nu, lead_t, and phi if estimated */
+static int n_crispr_nuis(CovarData *data) {
+  return 2 + (data->crispr_mod->est_dropout ? 1 : 0);
+}
+
+/* set the dropout probability, keeping it within bounds */
+static void set_dropout(CrisprMutModel *cm, double phi) {
+  if (phi < CPR_DROPOUT_MIN) phi = CPR_DROPOUT_MIN;
+  if (phi > CPR_DROPOUT_MAX) phi = CPR_DROPOUT_MAX;
+  cm->dropout = phi;
+}
+
+/* gradient of the log likelihood with respect to logit(phi).  The
+   dropout probability is optimized on the logit scale so that it
+   stays in (0, 1) */
+static double dropout_logit_grad(CrisprMutModel *cm) {
+  double phi = cm->dropout;
+  return cm->deriv_dropout * phi * (1.0 - phi);
+}
+
 int get_num_nuisance_params(TreeModel *mod, CovarData *data) {
   int retval = 0;
 
   if (data->crispr_mod != NULL)
-    retval += 2;
+    retval += n_crispr_nuis(data);
   else if (mod->subst_mod == HKY85)
     retval += 1;
   else if (mod->subst_mod == REV)
@@ -64,7 +86,9 @@ char *get_nuisance_param_name(TreeModel *mod, CovarData *data, int idx) {
       return "nu";
     if (idx == 1)
       return ("lead_t");
-    idx -= 2;  /* incrementally subtract each set of indices */
+    if (idx == 2 && idx < n_crispr_nuis(data))
+      return ("phi");
+    idx -= n_crispr_nuis(data);  /* incrementally subtract each set of indices */
   }
   else if (mod->subst_mod == HKY85) {
     if (idx == 0) 
@@ -175,6 +199,8 @@ void update_nuis_grad(TreeModel *mod, CovarData *data, Vector *nuis_grad) {
   if (data->crispr_mod != NULL) {
     vec_set(nuis_grad, idx++, data->crispr_mod->deriv_sil);
     vec_set(nuis_grad, idx++, data->crispr_mod->deriv_leading_t);
+    if (data->crispr_mod->est_dropout)
+      vec_set(nuis_grad, idx++, dropout_logit_grad(data->crispr_mod));
   }
   else if (mod->subst_mod == HKY85) {
     vec_set(nuis_grad, idx++, data->deriv_hky_kappa);
@@ -234,6 +260,8 @@ void save_nuis_params(Vector *stored_vals, TreeModel *mod, CovarData *data) {
   if (data->crispr_mod != NULL) {
     vec_set(stored_vals, idx++, data->crispr_mod->sil_rate);
     vec_set(stored_vals, idx++, data->crispr_mod->leading_t);
+    if (data->crispr_mod->est_dropout)
+      vec_set(stored_vals, idx++, data->crispr_mod->dropout);
   }
   else if (mod->subst_mod == HKY85) 
     vec_set(stored_vals, idx++, data->hky_kappa);
@@ -288,6 +316,8 @@ void update_nuis_params(Vector *stored_vals, TreeModel *mod, CovarData *data) {
     data->crispr_mod->leading_t = vec_get(stored_vals, idx++);
     if (data->crispr_mod->leading_t < CPR_T_FLOOR)
       data->crispr_mod->leading_t = CPR_T_FLOOR;
+    if (data->crispr_mod->est_dropout)
+      set_dropout(data->crispr_mod, vec_get(stored_vals, idx++));
   }
   else if (mod->subst_mod == HKY85) {
     data->hky_kappa = vec_get(stored_vals, idx++);
@@ -367,7 +397,14 @@ void nuis_param_pluseq(TreeModel *mod, CovarData *data, int idx, double inc) {
         data->crispr_mod->leading_t = CPR_T_FLOOR;
       return;
     }
-    idx -= 2; /* subtract for below */
+    if (idx == 2 && idx < n_crispr_nuis(data)) {
+      /* step on the logit scale */
+      double phi = data->crispr_mod->dropout;
+      double theta = log(phi) - log1p(-phi) + inc;
+      set_dropout(data->crispr_mod, 1.0 / (1.0 + exp(-theta)));
+      return;
+    }
+    idx -= n_crispr_nuis(data); /* subtract for below */
   }
   else if (mod->subst_mod == HKY85) {
     if (idx == 0) {
@@ -493,7 +530,9 @@ double nuis_param_get(TreeModel *mod, CovarData *data, int idx) {
       return data->crispr_mod->sil_rate;
     if (idx == 1)
       return data->crispr_mod->leading_t;
-    idx -= 2; /* subtract for below */
+    if (idx >= 2 && idx < n_crispr_nuis(data))
+      return data->crispr_mod->dropout;
+    idx -= n_crispr_nuis(data); /* subtract for below */
   }
   else if (mod->subst_mod == HKY85) {
     if (idx == 0)

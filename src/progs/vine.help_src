@@ -128,6 +128,19 @@ MAIN OPTIONS:
         across all sites or separately for each one depends on
         --crispr-modtype.
 
+    --dropout EST|<phi>
+        (for use with -i CRISPR) Model stochastic dropout of observed
+        states during sequencing, in addition to heritable
+        silencing, as in the PMM model of LAML (Mai, Chu & Raphael,
+        bioRxiv 2024).  A missing entry (-1) is explained either by
+        heritable silencing or by dropout of any other state with
+        probability <phi>; each observed entry contributes a factor of
+        1 - <phi>.  Use EST to estimate a single <phi> shared by all
+        sites, or give a fixed value between 0 and 0.99.  The estimate
+        starts at half the fraction of missing entries and is optimized
+        on the logit scale.  By default <phi> = 0, so every missing
+        entry is treated as heritable silencing.
+
     --mcmc, -J
         Obtain final samples by MCMC, for a better approximation of
         the true posterior distribution.  Sampling is carried out in the

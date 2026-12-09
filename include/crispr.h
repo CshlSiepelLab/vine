@@ -26,6 +26,11 @@ struct mgtab; /* forward declaration */
 #define CPR_SIL_RATE_INIT 0.4
 #define CPR_SIL_RATE_MAX 100.0
 
+/* bounds for an estimated dropout probability phi (cf. LAML's PMM
+   model); the lower bound keeps logit(phi) finite */
+#define CPR_DROPOUT_MIN 1.0e-6
+#define CPR_DROPOUT_MAX 0.99
+
 /* branch-length floor for irreversible model; kept small to avoid
    penalizing branches that are optimally zero */
 #define CPR_T_FLOOR 1.0e-8
@@ -62,6 +67,16 @@ typedef struct {
   double sil_rate;  /* rate of silencing */
   double deriv_sil; /* latest partial deriv of log likelihood wrt
                        sil_rate */
+  double dropout;   /* probability phi that a non-silent leaf state is
+                       observed as missing (-1) because of sequencing
+                       dropout, as in the PMM model of LAML (Mai, Chu &
+                       Raphael 2024).  Zero (the default) means every
+                       missing entry is attributed to heritable
+                       silencing.  Shared by all sites */
+  unsigned int est_dropout; /* if TRUE, dropout is estimated as a
+                               nuisance parameter */
+  double deriv_dropout; /* latest partial deriv of log likelihood wrt
+                           dropout (summed over sites) */
   double leading_t; /* length of leading branch to root */
   double deriv_leading_t; /* latest partial deriv of leading branch
                              len */
@@ -105,6 +120,8 @@ int cpr_get_mut(CrisprMutTable *M, int cell, int site);
 void cpr_set_mut(CrisprMutTable *M, int cell, int site, int val);
 
 void cpr_renumber_states(CrisprMutTable *M);
+
+double cpr_missing_fraction(CrisprMutTable *M);
 
 void cpr_deduplicate(CrisprMutTable *M, struct mgtab *mg);
 
@@ -159,6 +176,8 @@ void cpr_state_sets_resize(CrisprAncestralStateSets *sets, int newnnodes);
 
 List *cpr_get_state_set(CrisprAncestralStateSets *set, int *nodetypes,
                         TreeNode *n, int nstates);
+
+List *cpr_get_unr_state_set(CrisprAncestralStateSets *set, int nstates);
 
 void cpr_prepopulate_state_sets(CrisprAncestralStateSets *sets,
                                 int max_nstates);

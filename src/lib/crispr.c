@@ -243,6 +243,19 @@ static void cpr_geno_str(CrisprMutTable *M, MigTable *mg, int cell, String *s) {
   }
 }
 
+/* return fraction of entries in mutation table that are missing
+   (-1).  Under the PMM model with no heritable silencing this is the
+   maximum-likelihood estimate of the dropout probability, so it serves 
+   as an upper bound for initialization */
+double cpr_missing_fraction(CrisprMutTable *M) {
+  long nmiss = 0, ntot = (long)M->ncells * M->nsites;
+  for (int i = 0; i < M->ncells; i++)
+    for (int j = 0; j < M->nsites; j++)
+      if (cpr_get_mut(M, i, j) == -1) nmiss++;
+  return (ntot > 0 ? (double)nmiss / ntot : 0.0);
+}
+
+
 /* remove cells with duplicate genotypes and resize the table.
    Maintain a record of the names of duplicates so they can be
    re-added if necessary */
@@ -419,7 +432,9 @@ double cpr_ll_core(CrisprMutModel *cprmod, NJDerivs *derivs,
   int *state_set_storage = NULL;
   int *state_set_sizes = NULL;
   int pstate, lcstate, rcstate, cstate, sstate;
-      
+  double phi, site_deriv_dropout;
+  int use_dropout;
+
   /* set up "inside" probability matrices for pruning algorithm */
   pL = smalloc((cprmod->nstates+1) * sizeof(double*));
   for (j = 0; j < (cprmod->nstates+1); j++)
@@ -467,6 +482,15 @@ double cpr_ll_core(CrisprMutModel *cprmod, NJDerivs *derivs,
 
     nstates = cprmod->mut->sitewise_nstates[site] + 1; /* have to allow for silent state */
     silst = nstates - 1; /* silent state will always be last */
+
+    /* dropout probability (shared by all sites).  The dropout model
+       is active whenever phi is positive or is being estimated; in
+       the latter case it must remain active at phi = 0 so that the
+       outside probabilities needed for the gradient are computed for
+       every state at missing leaves */
+    phi = cprmod->dropout;
+    use_dropout = (phi > 0.0 || cprmod->est_dropout);
+    site_deriv_dropout = 0.0;
 
     for (nodeidx = 0; nodeidx < lst_size(traversal); nodeidx++) {
       n = lst_get_ptr(traversal, nodeidx);
@@ -516,15 +540,37 @@ double cpr_ll_core(CrisprMutModel *cprmod, NJDerivs *derivs,
         mut = cpr_get_mut(cprmod->mut, cell, site);
         state = (mut == -1 ? silst : mut);
         assert(state >= 0 && state <= silst);
-        pL[state][n->id] = 1;
 
-        /* also update nodetype */
-        if (state < silst) /* ancestral (0) or derived edit */
+        if (state < silst) { /* ancestral (0) or derived edit observed */
+          pL[state][n->id] = 1;
           nodetypes[n->id] = state;
-        else /* unrestricted if silent */
+          state_set = cpr_get_state_set(ancsets, nodetypes, n, nstates);
+          /* dropout model: an observed state escaped dropout with
+             probability 1 - phi.  This factor does not depend on the
+             tree, so it is added to ll directly rather than to pL */
+          if (use_dropout) {
+            ll += log1p(-phi);
+            if (derivs->branchgrad != NULL && cprmod->est_dropout)
+              site_deriv_dropout -= 1.0 / (1.0 - phi);
+          }
+        }
+        else { /* missing; unrestricted for purposes of the parent */
           nodetypes[n->id] = ancsets->NORESTRICT;
-
-        state_set = cpr_get_state_set(ancsets, nodetypes, n, nstates);
+          if (use_dropout) {
+            /* missing entry is either heritable silencing (prob 1
+               given the silent state) or dropout of any other state
+               (prob phi); all states are possible at the leaf */
+            for (i = 0; i < silst; i++)
+              pL[i][n->id] = phi;
+            pL[silst][n->id] = 1;
+            state_set = cpr_get_unr_state_set(ancsets, nstates);
+          }
+          else {
+            /* no dropout: missing implies the silent state */
+            pL[silst][n->id] = 1;
+            state_set = cpr_get_state_set(ancsets, nodetypes, n, nstates);
+          }
+        }
         state_set_sizes[n->id] = lst_size(state_set);
         for (i = 0; i < state_set_sizes[n->id]; i++)
           state_set_vals[n->id][i] = lst_get_int(state_set, i);
@@ -752,6 +798,35 @@ double cpr_ll_core(CrisprMutModel *cprmod, NJDerivs *derivs,
               pLbar[cstate][n->id] = 0.0;
           }
         }
+      }
+
+      /* derivative wrt dropout probability.  At a missing leaf w,
+         d pL[a][w] / d phi = 1 for every non-silent state a, so
+         d P / d phi = sum_w sum_{a != silent} outside(w, a), where
+         the (unscaled) outside probability is
+         pLbar[a][w] * exp(lscale_o[w]).  Divide by P = total_prob *
+         exp(lscale[root]) for the derivative of log P.  The
+         contribution of observed leaves (-1/(1-phi) each) was added
+         in the inside pass.  Not needed when phi is fixed */
+      if (use_dropout && cprmod->est_dropout) {
+        for (nodeidx = 0; nodeidx < npre_trav; nodeidx++) {
+          n = lst_get_ptr(pre_trav, nodeidx);
+          if (n->lchild != NULL) continue;
+          cell = cprmod->mod->msa_seq_idx[n->id];
+          if (cpr_get_mut(cprmod->mut, cell, site) != -1) continue;
+
+          double s = 0.0;
+          for (i = 0; i < silst; i++)
+            s += pLbar[i][n->id];
+          if (s == 0.0) continue;
+
+          expon = vec_get(lscale_o, n->id)
+            - vec_get(lscale, cprmod->mod->tree->id) - log(total_prob);
+          if (!isfinite(expon) || expon > 700.0) expon = 700.0;
+          if (expon < -745.0) expon = -745.0;
+          site_deriv_dropout += s * exp(expon);
+        }
+        derivs->deriv_dropout += site_deriv_dropout;
       }
 
       /* now compute branchwise derivatives in a final pass */
@@ -1198,6 +1273,27 @@ void cpr_state_sets_resize(CrisprAncestralStateSets *sets, int newnnodes) {
   sets->nnodes = newnnodes;
 }
 
+/* return (cached) unrestricted state set, i.e., a list of integers
+   from 0 to nstates - 1 inclusive.  Used for interior nodes of
+   unrestricted type and, under the dropout model, for leaves observed
+   as missing */
+List *cpr_get_unr_state_set(CrisprAncestralStateSets *set, int nstates) {
+  int i, j;
+  if (nstates >= lst_size(set->unr_lists)) {
+    /* fill in all of the ones up to the requested size and cache them */
+    for (i = lst_size(set->unr_lists); i <= nstates; i++) {
+      List *l = lst_new_int(i);
+      for (j = 0; j < i; j++)
+        lst_push_int(l, j);
+      lst_push_ptr(set->unr_lists, l); /* the ith element of
+                                          unr_lists will be a list
+                                          of integers from 0 to i-1,
+                                          inclusive */
+    }
+  }
+  return lst_get_ptr(set->unr_lists, nstates);
+}
+
 /* efficiently retrieve ancestral state set for a given node type and
    total number of states, using caching.  Specifically, if nodetype
    is NORESTRICT, returns a list of integers from 0 to nstates - 1
@@ -1206,7 +1302,7 @@ void cpr_state_sets_resize(CrisprAncestralStateSets *sets, int newnnodes) {
    is 0, returns a list containing zero only. */
 List *cpr_get_state_set(CrisprAncestralStateSets *set, int *nodetypes,
                         TreeNode *n, int nstates) {
-  int i, j;
+  int i;
 
   int nodetype = nodetypes[n->id];
   
@@ -1214,7 +1310,9 @@ List *cpr_get_state_set(CrisprAncestralStateSets *set, int *nodetypes,
 
     /* special case: node is a leaf but has NORESTRICT type; can
        only arise when node is observed to have silent state, in
-       which case that is the only state we need to consider */
+       which case that is the only state we need to consider (under
+       the dropout model, cpr_ll_core uses cpr_get_unr_state_set for
+       such leaves instead) */
     if (n->lchild == NULL) {
         if (nstates >= lst_size(set->sil_lists)) {
           /* fill in all of the ones up to the requested size and cache them */
@@ -1234,19 +1332,7 @@ List *cpr_get_state_set(CrisprAncestralStateSets *set, int *nodetypes,
     }
 
     /* otherwise return the appropriate unrestricted list */
-    if (nstates >= lst_size(set->unr_lists)) {
-      /* fill in all of the ones up to the requested size and cache them */
-      for (i = lst_size(set->unr_lists); i <= nstates; i++) {
-        List *l = lst_new_int(i);
-        for (j = 0; j < i; j++)
-          lst_push_int(l, j);
-        lst_push_ptr(set->unr_lists, l); /* the ith element of
-                                            unr_lists will be a list
-                                            of integers from 0 to i,
-                                            inclusive */
-      }
-    }
-    return lst_get_ptr(set->unr_lists, nstates);
+    return cpr_get_unr_state_set(set, nstates);
   }
   else { /* restricted list; includes the 0 case */
     if (nodetype >= lst_size(set->restr_lists)) {
@@ -1373,6 +1459,9 @@ CrisprMutModel *cpr_new_model(CrisprMutTable *M, TreeModel *mod,
   retval->Pt = NULL;
   retval->nthreads = 1;
   retval->deriv_sil = 0.0;
+  retval->dropout = 0.0;
+  retval->est_dropout = FALSE;
+  retval->deriv_dropout = 0.0;
   retval->deriv_leading_t = 0.0;
   retval->zero_likl = FALSE;
   retval->mig_warmup = FALSE;
@@ -1417,9 +1506,10 @@ void cpr_prep_model(CrisprMutModel *cprmod) {
 /* dump a CrisprMutModel object to a file.  For debugging */
 void cpr_print_model(CrisprMutModel *cprmod, FILE *F) {
   int j;
-  fprintf(F, "CrisprMutModel:\nmodel_type = %s\nnsites = %d\nncells = %d\nnstates = %d\nsilencing_rate = %f\n",
+  fprintf(F, "CrisprMutModel:\nmodel_type = %s\nnsites = %d\nncells = %d\nnstates = %d\nsilencing_rate = %f\ndropout = %f\n",
           (cprmod->model_type == SITEWISE ? "SITEWISE" : "GLOBAL"), cprmod->nsites,
-          cprmod->ncells, cprmod->nstates, cprmod->sil_rate);
+          cprmod->ncells, cprmod->nstates, cprmod->sil_rate,
+          cprmod->dropout);
   
   for (j = 0; j < cprmod->nsites; j++) {
     Vector *mutrates = lst_get_ptr(cprmod->sitewise_mutrates, j);
@@ -1539,6 +1629,7 @@ double cpr_ll_parallel(CrisprMutModel *cprmod, Vector *branchgrad,
       vec_zero(thread_derivs[t]->branchgrad);
       thread_derivs[t]->deriv_leading_t = 0.0;
       thread_derivs[t]->deriv_sil = 0.0;
+      thread_derivs[t]->deriv_dropout = 0.0;
     }
     else {
       thread_derivs[t]->branchgrad = NULL;
@@ -1577,10 +1668,12 @@ double cpr_ll_parallel(CrisprMutModel *cprmod, Vector *branchgrad,
     vec_zero(branchgrad);
     cprmod->deriv_leading_t = 0.0;
     cprmod->deriv_sil = 0.0;
+    cprmod->deriv_dropout = 0.0;
     for (int t = 0; t < nthreads; t++) {
       vec_plus_eq(branchgrad, thread_derivs[t]->branchgrad);
       cprmod->deriv_leading_t += thread_derivs[t]->deriv_leading_t;
       cprmod->deriv_sil += thread_derivs[t]->deriv_sil;
+      cprmod->deriv_dropout += thread_derivs[t]->deriv_dropout;
     }
   }
   

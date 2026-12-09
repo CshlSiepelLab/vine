@@ -41,6 +41,7 @@
 /* long-only options (no single-character equivalents) */
 #define OPT_TWO_STAGE 1001
 #define OPT_TWO_STAGE_NPAIRS 1003
+#define OPT_DROPOUT 1004
 #define DEFAULT_BATCHSIZE 10
 #define DEFAULT_LEARNRATE 0.05
 #define DEFAULT_NITER_CONV 50
@@ -126,6 +127,8 @@ int main(int argc, char *argv[]) {
   MigTable *migtable = NULL;
   List *migstates_lst = NULL;
   char *primary_state = NULL;
+  double crispr_dropout = 0.0;
+  unsigned int est_dropout = FALSE;
   
   struct option long_opts[] = {
     {"format", 1, 0, 'i'},
@@ -171,6 +174,7 @@ int main(int argc, char *argv[]) {
     {"two-stage-npairs", 1, 0, OPT_TWO_STAGE_NPAIRS},
     {"crispr-modtype", 1, 0, 'Y'},
     {"crispr-mutprior", 1, 0, 'p'},
+    {"dropout", 1, 0, OPT_DROPOUT},
     {"treeprior", 1, 0, 'P'},
     {"relclock", 0, 0, 'L'},
     {"migration", 1, 0, 'G'},
@@ -396,6 +400,18 @@ int main(int argc, char *argv[]) {
     case 'Z':
       planar_flow = TRUE;
       break;
+    case OPT_DROPOUT:
+      if (!strcmp(optarg, "EST"))
+        est_dropout = TRUE;
+      else {
+        char *endptr;
+        crispr_dropout = strtod(optarg, &endptr);
+        if (*endptr != '\0' || !isfinite(crispr_dropout) ||
+            crispr_dropout < 0 || crispr_dropout > CPR_DROPOUT_MAX)
+          die("ERROR: --dropout must be EST or a value between 0 and %g\n",
+              CPR_DROPOUT_MAX);
+      }
+      break;
     case 'p':
       if (!strcmp(optarg, "UNIF"))
         crispr_muttype = UNIF;
@@ -497,6 +513,9 @@ int main(int argc, char *argv[]) {
   if (migtable != NULL && is_crispr == FALSE)
       die("--migration requires -i CRISPR\n");
 
+  if ((est_dropout || crispr_dropout > 0) && is_crispr == FALSE)
+    die("--dropout requires -i CRISPR\n");
+
   if (migtable != NULL)
     migtable->rate_prior_mean = migration_rate_prior_mean;
 
@@ -551,6 +570,23 @@ int main(int argc, char *argv[]) {
         names[i] = ((String*)lst_get_ptr(crispr_muts->cellnames, i))->chars;
       ultrametric = TRUE;
       crispr_mod = cpr_new_model(crispr_muts, NULL, crispr_modtype, crispr_muttype);
+      if (est_dropout) {
+        /* start at half the fraction of missing entries, which is
+           the MLE of phi when all missingness is dropout */
+        crispr_mod->est_dropout = TRUE;
+        crispr_mod->dropout = 0.5 * cpr_missing_fraction(crispr_muts);
+        if (crispr_mod->dropout < CPR_DROPOUT_MIN)
+          crispr_mod->dropout = CPR_DROPOUT_MIN;
+        if (crispr_mod->dropout > CPR_DROPOUT_MAX)
+          crispr_mod->dropout = CPR_DROPOUT_MAX;
+        if (!silent) fprintf(stderr, "Estimating dropout probability (initial value %f)...\n",
+                             crispr_mod->dropout);
+      }
+      else if (crispr_dropout > 0) {
+        crispr_mod->dropout = crispr_dropout;
+        if (!silent) fprintf(stderr, "Using fixed dropout probability %f...\n",
+                             crispr_dropout);
+      }
       /* leave tree model null for now; fill in later */
 
     }
