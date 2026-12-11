@@ -8,6 +8,7 @@
  *   Silencing rate: <value>
  *   Mutation rate: <value>
  *   Negative-llh: <value>
+ *   Dropout rate: <value>     (optional; default 0)
  *
  * Branches in the tree are scaled by the LAML mutation rate before
  * likelihood evaluation.  The silencing rate is set from the LAML file.
@@ -24,7 +25,8 @@
 
 /* parse LAML parameter file; returns 0 on success */
 static int parse_laml_params(const char *fname, double *sil_rate,
-                             double *mut_rate, double *neg_llh) {
+                             double *mut_rate, double *neg_llh,
+                             double *dropout) {
   char line[1024], key[256];
   double val;
   int found_sil = 0, found_mut = 0, found_llh = 0;
@@ -47,6 +49,9 @@ static int parse_laml_params(const char *fname, double *sil_rate,
     }
     else if (strstr(key, "Negative-llh") != NULL) {
       *neg_llh = val;   found_llh = 1;
+    }
+    else if (strstr(key, "Dropout rate") != NULL) {
+      *dropout = val;
     }
   }
   fclose(f);
@@ -106,7 +111,7 @@ int main(int argc, char *argv[]) {
   TreeModel *mod;
   CrisprMutModel *cprmod;
   Vector *grad;
-  double ll, sil_rate, mut_rate, neg_llh, leading_t;
+  double ll, sil_rate, mut_rate, neg_llh, leading_t, dropout = 0.0;
 
   if (argc != 4) {
     fprintf(stderr,
@@ -115,7 +120,8 @@ int main(int argc, char *argv[]) {
   }
 
   /* read LAML parameters */
-  if (parse_laml_params(argv[3], &sil_rate, &mut_rate, &neg_llh) != 0)
+  if (parse_laml_params(argv[3], &sil_rate, &mut_rate, &neg_llh,
+                        &dropout) != 0)
     exit(1);
 
   /* fprintf(stderr, "LAML parameters:\n"); */
@@ -149,6 +155,7 @@ int main(int argc, char *argv[]) {
   cprmod = cpr_new_model(M, mod, SITEWISE, UNIF);
   cprmod->sil_rate = sil_rate;
   cprmod->leading_t = leading_t;
+  cprmod->dropout = dropout;
 
   cpr_prep_model(cprmod);
 
